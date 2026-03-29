@@ -1,30 +1,20 @@
 """
 SparseTap — KRAFTON AI R&D Hackathon Day 2
+석재민 (109)
 
-Key insight: Can't use prod of 64 terms (vanishing gradient).
-Instead: Use the FOURIER/WALSH domain.
-
-For a linear recurrence over GF(2):
-  seq[n] = XOR_{d in offsets} seq[n-d]  (+ noise)
-
-The tap polynomial p(x) = 1 + x^d1 + ... + x^dS annihilates the sequence.
-
-Key property: If p(x) is the minimal polynomial, then p(x)^2 = p(x^2) in GF(2).
-Also: the autocorrelation of the sequence reveals the tap structure.
-
-NEW APPROACH: Use the SPECTRAL method.
-Convert each sequence to ±1, compute autocorrelation.
-The autocorrelation of an LFSR sequence satisfies the same recurrence.
-So we can apply BM to the AUTOCORRELATION (which is less noisy due to averaging).
+6-bit XOR offset discovery from noisy sequences.
+Two approaches: (1) ISD, (2) Gradient Descent.
 """
-import os, functools, time
+import os, time, functools
 import numpy as np
-from collections import Counter
 print = functools.partial(print, flush=True)
 
 DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "problem2_data.txt")
 TEST_PREFIX = "0000010100011010010101100101001110100011110010110011010000111010"
-TEST_BITS = np.array([int(c) for c in TEST_PREFIX], dtype=np.int8)
+
+# ============================================================
+# Data Loading
+# ============================================================
 
 def load_data(path=DATA_PATH):
     seqs = []
@@ -34,7 +24,18 @@ def load_data(path=DATA_PATH):
             if line: seqs.append([int(c) for c in line])
     return np.array(seqs, dtype=np.uint8)
 
-def verify_quick(data, offsets):
+# ============================================================
+# Utilities
+# ============================================================
+
+def bits_to_uint64(bits):
+    val = np.uint64(0)
+    for i in range(min(64, len(bits))):
+        if bits[i]:
+            val |= np.uint64(1) << np.uint64(i)
+    return val
+
+def verify_offsets(data, offsets):
     if not offsets: return 0.5
     N, L = data.shape; W = max(offsets)
     err = tot = 0
@@ -44,293 +45,206 @@ def verify_quick(data, offsets):
         err += np.sum(x != data[:, n]); tot += N
     return err / tot
 
-def predict_test(offsets, prefix=TEST_BITS, total_len=256):
-    seq = np.zeros(total_len, dtype=np.int8)
-    seq[:len(prefix)] = prefix
+def predict_test(offsets, total_len=256):
+    prefix = [int(c) for c in TEST_PREFIX]
+    seq = prefix + [0] * (total_len - len(prefix))
     for n in range(len(prefix), total_len):
         val = 0
         for d in offsets:
             if n - d >= 0: val ^= seq[n - d]
         seq[n] = val
-    return seq[len(prefix):]
+    return ''.join(str(x) for x in seq[len(prefix):])
 
 # ============================================================
-# Approach 1: Autocorrelation + Gaussian Elimination
+# Approach 1: Information Set Decoding (ISD)
 # ============================================================
 
-def approach_autocorrelation(data, max_d=64):
-    """
-    1. Compute averaged autocorrelation across all sequences (±1 space)
-    2. The autocorrelation satisfies the same LFSR recurrence
-    3. Since autocorrelation is averaged over 2000 seqs, noise is reduced
-    4. Apply Gaussian elimination to find the recurrence
-    """
+def gf2_solve_packed(rows_packed, b_vec, n_cols=64):
+    """Solve GF(2) system using packed uint64 rows.
+    Returns (particular_solution, kernel_basis) or None."""
+    n_rows = len(rows_packed)
+    rows = rows_packed.copy().astype(np.uint64)
+    b = b_vec.copy().astype(np.uint8)
+
+    pivot_col = [-1] * n_rows
+    col_to_row = [-1] * n_cols
+
+    row = 0
+    for col in range(n_cols):
+        found = -1
+        for r in range(row, n_rows):
+            if (int(rows[r]) >> col) & 1:
+                found = r; break
+        if found == -1: continue
+
+        rows[row], rows[found] = rows[found].copy(), rows[row].copy()
+        b[row], b[found] = b[found].copy(), b[row].copy()
+        pivot_col[row] = col
+        col_to_row[col] = row
+
+        for r in range(n_rows):
+            if r != row and (int(rows[r]) >> col) & 1:
+                rows[r] ^= rows[row]
+                b[r] ^= b[row]
+        row += 1
+
+    rank = row
+    free_cols = [c for c in range(n_cols) if col_to_row[c] == -1]
+
+    x0 = np.zeros(n_cols, dtype=np.uint8)
+    for r in range(rank):
+        x0[pivot_col[r]] = b[r]
+
+    kernel = []
+    for fc in free_cols:
+        v = np.zeros(n_cols, dtype=np.uint8)
+        v[fc] = 1
+        for r in range(rank):
+            if (int(rows[r]) >> fc) & 1:
+                v[pivot_col[r]] = 1
+        kernel.append(v)
+
+    return x0, kernel
+
+def isd_search(data, max_d=64, n_trials=500000, n_sample=60):
+    """Information Set Decoding for LPN."""
     print("\n" + "="*60)
-    print("APPROACH 1: Autocorrelation Method")
+    print("APPROACH 1: Information Set Decoding (ISD)")
     print("="*60)
 
     N, L = data.shape
-    s = 1 - 2 * data.astype(np.float64)  # ±1 encoding
 
-    # Compute cross-bit correlation matrix
-    # R[d] = (1/N) * sum_i (1/(L-d)) * sum_n s_i[n]*s_i[n+d]
-    print("  Computing autocorrelation R[d] for d=0..127...")
-    max_lag = min(128, L - 1)
-    R = np.zeros(max_lag + 1)
-    for d in range(max_lag + 1):
-        total = 0
-        count = 0
-        for n in range(L - d):
-            total += np.sum(s[:, n] * s[:, n + d])
-            count += N
-        R[d] = total / count
+    # Build packed LPN samples
+    print("  Building packed LPN samples...")
+    all_a_packed = []
+    all_b = []
+    for i in range(N):
+        for n in range(max_d, L):
+            row_bits = np.array([data[i, n - j - 1] for j in range(max_d)], dtype=np.uint8)
+            all_a_packed.append(bits_to_uint64(row_bits))
+            all_b.append(data[i, n])
 
-    print(f"  R[0]={R[0]:.4f}")
-    print(f"  Non-trivial correlations (|R[d]| > 0.01):")
-    for d in range(1, max_lag + 1):
-        if abs(R[d]) > 0.01:
-            print(f"    R[{d}] = {R[d]:.4f}")
+    all_a_packed = np.array(all_a_packed, dtype=np.uint64)
+    all_b = np.array(all_b, dtype=np.uint8)
+    M_total = len(all_b)
+    print(f"  Total samples: {M_total}")
 
-    # The autocorrelation of a noisy LFSR:
-    # R_noisy[d] = (1-2p)^2 * R_clean[d]  for d > 0
-    # where p = 0.2, so (1-2*0.2)^2 = 0.36
-    # R_clean satisfies the same LFSR recurrence!
-    # So R_noisy also satisfies it (scaled version).
+    # Build unpacked subset for fast agreement checking
+    check_size = min(50000, M_total)
+    check_idx = np.random.choice(M_total, check_size, replace=False)
+    all_a_unpacked = np.zeros((check_size, 64), dtype=np.uint8)
+    for idx_i, orig_i in enumerate(check_idx):
+        val = int(all_a_packed[orig_i])
+        for j in range(64):
+            all_a_unpacked[idx_i, j] = (val >> j) & 1
+    check_b = all_b[check_idx]
 
-    # Apply Gaussian elimination to find the recurrence of R
-    # R[n] = c1*R[n-1] + c2*R[n-2] + ... + cW*R[n-W]
-    # This is a REAL-valued linear system (not GF(2))!
+    def check_agreement(t):
+        pred = (all_a_unpacked @ t) % 2
+        return np.mean(pred == check_b)
 
-    print("\n  Solving linear system for recurrence coefficients...")
+    # ISD main loop
+    print(f"  Running ISD: {n_trials} trials, {n_sample} rows per trial")
+    t0 = time.time()
+    best_agreement = 0.5
+    best_offsets = None
 
-    # Build system: for each n, R[n] = sum_d c_d * R[n-d]
-    # Use n = max_d..max_lag
-    # A_mat[row, col] = R[n - col - 1], b_vec[row] = R[n]
-    n_eqs = max_lag - max_d
-    A_mat = np.zeros((n_eqs, max_d))
-    b_vec = np.zeros(n_eqs)
-    for i, n in enumerate(range(max_d, max_lag)):
-        for d in range(max_d):
-            A_mat[i, d] = R[n - d - 1]
-        b_vec[i] = R[n]
+    for trial in range(n_trials):
+        idx = np.random.choice(M_total, n_sample, replace=False)
+        result = gf2_solve_packed(all_a_packed[idx], all_b[idx])
+        if result is None: continue
 
-    # Solve least squares
-    c_real, residuals, rank, sv = np.linalg.lstsq(A_mat, b_vec, rcond=None)
+        x0, kernel = result
+        if len(kernel) > 10: continue
 
-    print(f"  Residual norm: {np.sqrt(np.sum((A_mat @ c_real - b_vec)**2)):.6f}")
-    print(f"  Coefficients (top by magnitude):")
-    sorted_idx = np.argsort(-np.abs(c_real))
-    for i in range(min(20, max_d)):
-        idx = sorted_idx[i]
-        if abs(c_real[idx]) > 0.01:
-            print(f"    c[{idx+1}] = {c_real[idx]:.4f}")
+        for mask in range(1 << len(kernel)):
+            t = x0.copy()
+            for k in range(len(kernel)):
+                if (mask >> k) & 1:
+                    t ^= kernel[k]
 
-    # The recurrence in ±1 space corresponds to multiplication.
-    # In GF(2)/XOR space, the tap polynomial has the same structure.
-    # The coefficients should be close to ±1 for taps and ~0 for non-taps.
-    # Actually, the ±1 autocorrelation recurrence coefficients
-    # correspond to the REAL-valued coefficients of the linear predictor.
-    # For an LFSR with taps {d1,...,dS}, the clean R satisfies:
-    #   R[n] = R[n-d1] + R[n-d2] + ... + R[n-dS]  (in some sense)
-    # But this isn't exactly right because we're in ±1 not GF(2).
+            weight = int(np.sum(t))
+            if weight < 1 or weight > 16: continue
 
-    # In GF(2), the relation is multiplicative in ±1:
-    # s[n] = s[n-d1]*s[n-d2]*...*s[n-dS] * noise
-    # Not additive! So autocorrelation approach needs adjustment.
+            agreement = check_agreement(t)
+            if agreement > best_agreement + 0.01:
+                offsets = sorted((np.where(t == 1)[0] + 1).tolist())
+                best_agreement = agreement
+                best_offsets = offsets
+                print(f"  Trial {trial+1}: offsets={offsets}, agree={agreement:.4f}")
 
-    # ALTERNATIVE: Use the ±1 relation directly.
-    # E[s[n] * s[n-d1] * ... * s[n-dS]] = (1-2p) = 0.6
+            if agreement > 0.75:
+                offsets = sorted((np.where(t == 1)[0] + 1).tolist())
+                print(f"  FOUND at trial {trial+1}! offsets={offsets}")
+                return offsets
 
-    # The MULTI-POINT correlation for the correct offset set = 0.6
-    # For wrong sets = 0 (assuming independence)
+        if (trial + 1) % 10000 == 0:
+            elapsed = time.time() - t0
+            print(f"  {trial+1}/{n_trials} ({elapsed:.0f}s, "
+                  f"{(trial+1)/elapsed:.0f}/s) best={best_agreement:.4f}")
 
-    # So we need to find which S-subset gives correlation 0.6
-    # This is the original problem...
-
-    # BUT: the autocorrelation R[d] = E[s[n]*s[n-d]] tells us about
-    # TWO-point correlations, which arise from the LFSR structure.
-
-    # For a clean LFSR with taps {d1,...,dS}:
-    # s[n] = s[n-d1]*...*s[n-dS]
-    # R_clean[d] = E[s[n]*s[n+d]] = E[s[n]*s[n+d]]
-    # For an m-sequence (maximal length LFSR), R[d] = -1/(2^L-1) for d ≠ 0
-    # But our LFSR may not be maximal.
-
-    # With noise: R_noisy[d] = (1-2p) * R_between_noisy[d]
-    # Hmm, this gets complicated.
-
-    # Let me try a completely different approach:
-    # PAIRWISE SEQUENCE APPROACH
-    # For two sequences s1, s2 with same taps but different seeds:
-    # s1[n]*s2[n] is NOT useful (different seeds).
-    # But within a single sequence:
-    # E[s[n]*s[n-d]] depends on the LFSR structure.
-
-    # APPROACH: Just try threshold-based extraction from the autocorrelation
-    # The coefficients c_real that are significantly non-zero might indicate taps.
-
-    # Round to GF(2): take positions where |c_real| is large
-    threshold = 0.1
-    candidate_offsets = sorted([i+1 for i in range(max_d) if abs(c_real[i]) > threshold])
-    print(f"\n  Candidate offsets (|c| > {threshold}): {candidate_offsets}")
-
-    if candidate_offsets:
-        nr = verify_quick(data, candidate_offsets)
-        print(f"  Noise rate: {nr:.4f}")
-
-        # Try subsets
-        if nr > 0.3:
-            print("  Trying to refine...")
-            # Sort by coefficient magnitude, try top-k
-            sorted_offsets = sorted(range(max_d), key=lambda i: -abs(c_real[i]))
-            for k in range(1, min(17, len(candidate_offsets)+1)):
-                trial = sorted([sorted_offsets[i]+1 for i in range(k)])
-                nr = verify_quick(data, trial)
-                if nr < 0.25:
-                    print(f"  FOUND with top-{k}: {trial}, nr={nr:.4f}")
-                    return trial
-                if k <= 5:
-                    print(f"    top-{k}={trial}: nr={nr:.4f}")
-
-    return candidate_offsets
+    return best_offsets
 
 # ============================================================
-# Approach 2: Exhaustive low-weight search with fast eval
+# Approach 2: Gradient Descent (numerical method)
 # ============================================================
 
-def exhaustive_search(data, max_d=64, max_weight=6):
-    """Try all offset combinations up to weight max_weight.
-    Use vectorized evaluation for speed."""
+def gd_search(data, max_d=64, epochs=2000, n_trials=10):
+    """Gradient descent with soft XOR relaxation."""
     print("\n" + "="*60)
-    print("APPROACH 2: Exhaustive Low-Weight Search")
-    print("="*60)
-
-    N, L = data.shape
-    from itertools import combinations
-
-    # Precompute shifted data for fast XOR
-    # For offsets d1,..,dS: parity[n] = data[:,n] ^ data[:,n-d1] ^ ... ^ data[:,n-dS]
-    # Count matches = sum over n of sum over seqs of (parity==0)
-
-    # Vectorized: for a given set of offsets, compute all parities at once
-    def fast_check(offsets):
-        W = max(offsets)
-        total = 0; match = 0
-        for n in range(W, L):
-            x = data[:, n].copy()
-            for d in offsets:
-                x ^= data[:, n - d]
-            match += np.sum(x == 0)
-            total += N
-        return match / total  # should be ~0.8 for correct offsets
-
-    best = None
-    best_score = 0.5
-
-    for w in range(1, max_weight + 1):
-        n_combos = 1
-        for i in range(w):
-            n_combos = n_combos * (max_d - i) // (i + 1)
-        print(f"\n  Weight {w}: {n_combos} combinations")
-
-        t0 = time.time()
-        checked = 0
-        for combo in combinations(range(1, max_d + 1), w):
-            score = fast_check(list(combo))
-            if score > best_score + 0.01:
-                best_score = score
-                best = list(combo)
-                print(f"    {combo}: score={score:.4f}")
-            if score > 0.75:
-                print(f"    FOUND! {combo}: score={score:.4f}")
-                return list(combo)
-
-            checked += 1
-            if checked % 10000 == 0:
-                elapsed = time.time() - t0
-                print(f"    checked {checked}/{n_combos}, {elapsed:.0f}s")
-
-            # Time limit per weight
-            if time.time() - t0 > 120:  # 2 min per weight
-                print(f"    Time limit reached for weight {w}")
-                break
-
-        print(f"  Best at weight {w}: {best}, score={best_score:.4f}")
-        if best_score > 0.75:
-            break
-
-    return best if best else []
-
-# ============================================================
-# Approach 3: Gradient Descent (for report requirement)
-# ============================================================
-
-def gd_search(data, max_d=64):
-    """GD with relaxed soft-XOR (avoid prod of 64 terms)."""
-    print("\n" + "="*60)
-    print("APPROACH 3: Gradient Descent")
+    print("APPROACH 2: Gradient Descent")
     print("="*60)
     import torch
 
-    N, L = data.shape; W = max_d
-    data_t = torch.tensor(data.astype(np.float32))
+    N, L = data.shape
 
-    # Instead of prod trick, use ADDITIVE relaxation:
-    # In GF(2): XOR is sum mod 2.
-    # Relax: compute z = sum_d mask_d * seq[n-d], then P(seq[n]=1) ≈ sigmoid(z)
-    # This isn't exactly right but provides gradient signal.
+    # Build equations
+    print("  Building equations...")
+    rows_A = []; rows_b = []
+    for seq in data:
+        for n in range(max_d, L):
+            rows_A.append([seq[n - d] for d in range(1, max_d + 1)])
+            rows_b.append(seq[n])
+    A_t = torch.tensor(np.array(rows_A, dtype=np.float32))
+    b_t = torch.tensor(np.array(rows_b, dtype=np.float32))
+    M = len(rows_b)
+    batch_size = min(30000, M)
+    print(f"  {M} equations")
 
     best_offsets = []; best_nr = 0.5
 
-    for trial in range(10):
-        w = torch.randn(max_d) * 0.1 - 3.0
-        init_on = np.random.choice(max_d, np.random.randint(2, 12), replace=False)
+    for trial in range(n_trials):
+        w = torch.randn(max_d) * 0.01 - 3.0
+        init_on = np.random.choice(max_d, np.random.randint(3, 14), replace=False)
         with torch.no_grad():
             for j in init_on: w[j] = 3.0
         w.requires_grad_(True)
         opt = torch.optim.Adam([w], lr=0.05)
 
-        # Sample sequences
-        seq_idx = np.random.choice(N, min(500, N), replace=False)
-        batch = data_t[seq_idx]
-
-        for epoch in range(1000):
+        for epoch in range(epochs):
             opt.zero_grad()
+            idx = torch.randint(0, M, (batch_size,))
             mask = torch.sigmoid(w)
-
-            total_loss = 0; count = 0
-            # Sample random positions
-            positions = np.random.choice(range(W, L), min(50, L-W), replace=False)
-            for n in positions:
-                lagged = torch.stack([batch[:, n-d] for d in range(1, W+1)], dim=1)
-                # Additive model: z = sum(mask * lagged * 2 - mask)
-                # XOR is like sum mod 2: use sin^2(pi * sum) as proxy
-                weighted = mask.unsqueeze(0) * lagged
-                z = weighted.sum(dim=1)  # (bN,)
-                # P(bit=1) = 0.5 - 0.5*cos(pi*z) (for integer z, this gives XOR parity)
-                p1 = 0.5 - 0.5 * torch.cos(np.pi * z)
-                # With noise: P(observed=1) = p1*0.8 + (1-p1)*0.2
-                p_obs_1 = p1 * 0.8 + (1 - p1) * 0.2
-                target = batch[:, n]
-                pc = target * p_obs_1 + (1 - target) * (1 - p_obs_1)
-                total_loss += -torch.log(pc + 1e-10).mean()
-                count += 1
-
-            loss = total_loss / count + 0.01 * mask.sum()
+            signs = 1 - 2 * mask.unsqueeze(0) * A_t[idx]
+            prod = torch.prod(signs, dim=1)
+            p0 = 0.5 + 0.5 * prod
+            pt0 = p0 * 0.8 + (1 - p0) * 0.2
+            pc = (1 - b_t[idx]) * pt0 + b_t[idx] * (1 - pt0)
+            loss = -torch.log(pc + 1e-10).mean() + 0.01 * mask.sum()
             loss.backward()
             opt.step()
 
         m = torch.sigmoid(w).detach().numpy()
         offsets = sorted((np.where(m > 0.5)[0] + 1).tolist())
         if offsets:
-            nr = verify_quick(data, offsets)
-            if (trial+1) % 3 == 0 or nr < 0.3:
-                print(f"  T{trial+1}: {offsets}, nr={nr:.4f}")
+            nr = verify_offsets(data, offsets)
+            if trial % 3 == 0 or nr < 0.3:
+                print(f"  Trial {trial+1}: offsets={offsets}, nr={nr:.4f}")
             if abs(nr - 0.2) < abs(best_nr - 0.2):
                 best_nr = nr; best_offsets = offsets
-            if nr < 0.22: break
+            if nr < 0.22: return best_offsets
 
-    print(f"\n  GD best: {best_offsets}, nr={best_nr:.4f}")
+    print(f"  GD best: {best_offsets}, nr={best_nr:.4f}")
     return best_offsets
 
 # ============================================================
@@ -338,30 +252,28 @@ def gd_search(data, max_d=64):
 # ============================================================
 
 if __name__ == "__main__":
-    print("Loading data...")
+    print("SparseTap Solver")
+    print("="*60)
+
+    print("\nLoading data...")
     data = load_data()
-    print(f"  {data.shape[0]} sequences, {data.shape[1]} bits each")
+    N, L = data.shape
+    print(f"  {N} sequences, {L} bits each")
 
-    # Approach 1: Autocorrelation
+    # Approach 1: ISD
     t0 = time.time()
-    offsets1 = approach_autocorrelation(data)
-    nr1 = verify_quick(data, offsets1) if offsets1 else 0.5
-    print(f"  Autocorr took {time.time()-t0:.0f}s")
+    offsets1 = isd_search(data, n_trials=500000, n_sample=60)
+    nr1 = verify_offsets(data, offsets1) if offsets1 else 0.5
+    print(f"  ISD: offsets={offsets1}, nr={nr1:.4f}, time={time.time()-t0:.0f}s")
 
-    # Approach 2: Exhaustive (up to weight 5)
+    # Approach 2: GD
     t0 = time.time()
-    offsets2 = exhaustive_search(data, max_weight=5)
-    nr2 = verify_quick(data, offsets2) if offsets2 else 0.5
-    print(f"  Exhaustive took {time.time()-t0:.0f}s")
-
-    # Approach 3: GD
-    t0 = time.time()
-    offsets3 = gd_search(data)
-    nr3 = verify_quick(data, offsets3) if offsets3 else 0.5
-    print(f"  GD took {time.time()-t0:.0f}s")
+    offsets2 = gd_search(data, epochs=1000, n_trials=5)
+    nr2 = verify_offsets(data, offsets2) if offsets2 else 0.5
+    print(f"  GD: offsets={offsets2}, nr={nr2:.4f}, time={time.time()-t0:.0f}s")
 
     # Choose best
-    candidates = [(offsets1, nr1), (offsets2, nr2), (offsets3, nr3)]
+    candidates = [(offsets1, nr1), (offsets2, nr2)]
     candidates = [(o, n) for o, n in candidates if o]
     if candidates:
         final, nr_final = min(candidates, key=lambda x: abs(x[1] - 0.2))
@@ -373,10 +285,11 @@ if __name__ == "__main__":
     print(f"NOISE RATE: {nr_final:.4f}")
     print(f"{'='*60}")
 
-    if final:
-        pred = predict_test(final)
-        answer = ''.join(str(x) for x in pred)
+    if final and nr_final < 0.25:
+        answer = predict_test(final)
         print(f"\nAnswer ({len(answer)} bits):\n{answer}")
         out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "answer.txt")
         with open(out, "w") as f: f.write(answer)
         print(f"Saved to {out}")
+    else:
+        print("No valid solution found.")
